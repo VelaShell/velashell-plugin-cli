@@ -2,6 +2,20 @@
 
 > 给 AI 代理与新加入者的操作约定。**动手之前先读完本文件,以及它指向的文档。**
 
+## 零、红线速查
+
+> 最容易被漏掉的硬规则:动手前逐条对照,提交前再对一遍。细则见后文各节,与后文冲突时以后文为准。
+
+1. **提交信息与 PR 描述不附加 AI 工具署名**:不加 `Co-Authored-By: Claude …`,也不加 `🤖 Generated with Claude Code` 之类的行。
+2. **改了行为、接口、配置项、命令行、构建流程或版本纪律,必须同时在 velashell-docs 提 PR**(`zh/` 与 `en/` 一起改,两个 PR 正文互相引用);`zh|en/cli/cli.md` 是 CLI 手册,改了命令行的参数、输出或行为就要改它。
+3. **本仓库只产出 `vela-plugin` 这一个包**:插件工程 `dotnet build -t:PackVpx` 用的是 sdk 仓库里随 `.Build` 分发的打包器,所以改 `vela-plugin` 的命令面不会波及别的仓库。
+4. **`VelaShell.PluginSdk` 的 `PackageReference` 版本写成字面量**,不抽成 MSBuild 属性,否则 Dependabot 与 `dotnet add package` 认不出这条依赖。
+5. **版本号由 `scripts/Set-Version.ps1` 在发版时写**,CI 有「Version consistency check」;属性名 `VelaToolsVersion` 别改,CI、脚本与 velashell-docs 的发版流程都按它对接。
+6. **需要 SDK 里还没发布的契约时,编译不过是预期内的**:不要 `dotnet pack` 本地包、不要加本地 NuGet 源、不要把版本指到还不存在的号,只交代「需要先发一版 SDK」。
+7. **本仓库在 `Directory.Build.props` 里开了 `runtime-async=on`**:`Span` / `ReadOnlySpan` / ref struct 不许跨 `await` 存活(编译器不报 CS4007,挂起后它会变空)。
+8. **测试命令用 `dotnet test VelaShell.Plugin.Cli.slnx -c Debug`**。
+9. **`dev` 上没有未合并的 PR 时,一律直接在 `dev` 提交,并从 `dev` 创建 PR 合并到 `main`**,不要为此另开 `feat/xxx` / `fix/xxx` 分支;PR 描述写明主要改动,以及是否涉及文档(涉及则附文档链接)。
+
 ## 一、开工前必读:velashell-docs
 
 VelaShell 生态的**全部文档**集中在一个仓库:
@@ -89,3 +103,4 @@ Avalonia 版本锁与它的构建期核对(`VELA1000` / `VELA1006`)在本仓库�
 ### 提交约束
 
 - **所有提交信息与 PR 描述都不要附加 Claude Code 等 AI 工具的作者信息** —— 不加 `Co-Authored-By: Claude …` 行,也不加 `🤖 Generated with Claude Code` 之类的署名。VelaShell 下所有仓库一致适用。
+- **`dev` 分支上没有未合并的 PR 时,提交与建 PR 都走 `dev`**:直接在 `dev` 上提交,再从 `dev` 创建 PR 合并到 `main`,无需另开分支来合并。只有 `dev` 上已经有未合并的 PR、需要并行处理另一件独立的事时,才按 `feat/xxx` / `fix/xxx` 另开分支(`xxx` 为简短英文描述,不许用中文)。
