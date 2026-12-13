@@ -24,6 +24,12 @@ internal sealed record StatusRequest(
     TimeSpan? Timeout = null,
     bool Json = false);
 
+/// <summary><c>withdraw</c> 命令的核心入参。</summary>
+internal sealed record WithdrawRequest(
+    string Target,
+    bool Yes = false,
+    bool Json = false);
+
 /// <summary>
 /// 发布相关子命令(<c>push</c> / <c>status</c> / <c>withdraw</c>)的入口与核心实现。
 /// 退出码约定:0 成功、1 失败、2 尚未得出结论(pending / needs_review / --wait 超时)。
@@ -128,6 +134,116 @@ internal static partial class Program
         {
             return WriteCommandFailure("status", json, ex, Console.Out, Console.Error);
         }
+    }
+
+    private static int Withdraw(string[] args)
+    {
+        PublishOptions options = PublishOptions.Parse(args);
+        bool json = options.Has("--json");
+        try
+        {
+            string target = options.Positional.FirstOrDefault()
+                ?? throw new CliException("Missing version target. Usage: vela-plugin withdraw <id>@<version> --yes");
+            bool yes = options.Has("--yes");
+            bool allowInsecureHttp = options.Has("--allow-insecure-http");
+
+            // 先在本地完成格式与 --yes 校验,不通过绝不连网也不要求密钥。
+            if (!TrySplitExactVersionTarget(target, out _, out _))
+            {
+                return WriteError("withdraw", json,
+                    $"Invalid target '{target}'. Expected <id>@<version> (for example, acme.snippets@1.0.0).",
+                    null, null, Console.Out, Console.Error);
+            }
+            if (!yes)
+            {
+                return WriteError("withdraw", json,
+                    $"Withdrawing {target} will physically delete this published package from the marketplace and cannot be undone. Pass --yes to confirm.",
+                    null, null, Console.Out, Console.Error);
+            }
+
+            string apiKey = MarketPublisher.ResolveApiKey(options.Get("--api-key"));
+            using var publisher = new MarketPublisher(options.Get("--source"), apiKey, allowInsecureHttp);
+            return WithdrawCore(new WithdrawRequest(target, yes, json), publisher, Console.Out, Console.Error);
+        }
+        catch (Exception ex) when (ex is CliException or MarketRequestException or IOException)
+        {
+            return WriteCommandFailure("withdraw", json, ex, Console.Out, Console.Error);
+        }
+    }
+
+    /// <summary>执行 <c>withdraw</c> 核心逻辑:校验 <c>&lt;id&gt;@&lt;version&gt;</c> 与 <c>--yes</c> 后调用商店撤回接口。</summary>
+    internal static int WithdrawCore(
+        WithdrawRequest request,
+        MarketPublisher publisher,
+        TextWriter stdout,
+        TextWriter stderr)
+    {
+        if (!TrySplitExactVersionTarget(request.Target, out string id, out string version))
+        {
+            return WriteError("withdraw", request.Json,
+                $"Invalid target '{request.Target}'. Expected <id>@<version> (for example, acme.snippets@1.0.0).",
+                null, null, stdout, stderr);
+        }
+        if (!request.Yes)
+        {
+            return WriteError("withdraw", request.Json,
+                $"Withdrawing {id}@{version} will physically delete this published package from the marketplace and cannot be undone. Pass --yes to confirm.",
+                null, null, stdout, stderr);
+        }
+
+        try
+        {
+            publisher.Withdraw(id, version);
+        }
+        catch (MarketRequestException ex)
+        {
+            return WriteCommandFailure("withdraw", request.Json, ex, stdout, stderr);
+        }
+
+        if (request.Json)
+        {
+            WriteJson(stdout, new
+            {
+                ok = true,
+                command = "withdraw",
+                market = publisher.BaseUrl,
+                pluginId = id,
+                version,
+                result = "withdrawn",
+                state = "withdrawn",
+                final = true,
+                findings = Array.Empty<object>()
+            });
+        }
+        else
+        {
+            stdout.WriteLine($"Withdrew {id}@{version} from {publisher.BaseUrl}.");
+        }
+        return 0;
+    }
+
+    private static bool TrySplitExactVersionTarget(string? target, out string id, out string version)
+    {
+        id = "";
+        version = "";
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            return false;
+        }
+        int at = target.IndexOf('@', StringComparison.Ordinal);
+        if (at <= 0 || at >= target.Length - 1)
+        {
+            return false;
+        }
+        string left = target[..at];
+        string right = target[(at + 1)..];
+        if (right.Contains('@', StringComparison.Ordinal) || string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
+        {
+            return false;
+        }
+        id = left;
+        version = right;
+        return true;
     }
 
     /// <summary>执行 <c>push</c> 核心逻辑:校验本地包 → 读清单 → 流式上传 → 可选等待检测结果。</summary>

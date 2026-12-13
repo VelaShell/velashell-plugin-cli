@@ -60,6 +60,7 @@ internal static partial class Program
             "search" => Search(rest),
             "push" => Push(rest),
             "status" => Status(rest),
+            "withdraw" => Withdraw(rest),
             "dev" => Dev(rest),
             "doctor" => Doctor(rest),
             "hosts" => Hosts(rest),
