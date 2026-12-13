@@ -231,12 +231,47 @@ public class MarketPublisherTests
         Assert.IsTrue(duplicate.Duplicate);
     }
 
+    private sealed class CancelTokenObservingContent(string json) : HttpContent
+    {
+        private readonly byte[] _bytes = Encoding.UTF8.GetBytes(json);
+
+        public bool ObservedCancelableToken { get; private set; }
+
+        protected override void SerializeToStream(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            ObservedCancelableToken |= cancellationToken.CanBeCanceled;
+            stream.Write(_bytes, 0, _bytes.Length);
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            stream.WriteAsync(_bytes).AsTask();
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            ObservedCancelableToken |= cancellationToken.CanBeCanceled;
+            return stream.WriteAsync(_bytes, cancellationToken).AsTask();
+        }
+
+        protected override Stream CreateContentReadStream(CancellationToken cancellationToken)
+        {
+            ObservedCancelableToken |= cancellationToken.CanBeCanceled;
+            return new MemoryStream(_bytes, writable: false);
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = _bytes.Length;
+            return true;
+        }
+    }
+
     [TestMethod]
     public void Errors_Redirect_403JsonAndProblemDetails_429RetryAfter_NeverLeakSecret()
     {
+        using CancelTokenObservingContent forbiddenContent = new("""{ "error": "Out of scope", "code": "out_of_scope" }""");
         using StubHandler stub = new();
         stub.EnqueueStatus(HttpStatusCode.Found, r => r.Headers.Location = new Uri("https://other.example.com/api/publish/whoami"));
-        stub.EnqueueJson(HttpStatusCode.Forbidden, """{ "error": "Out of scope", "code": "out_of_scope" }""");
+        stub.Enqueue(_ => new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = forbiddenContent });
         stub.EnqueueJson(HttpStatusCode.Forbidden, """{ "title": "Forbidden", "detail": "Owner mismatch" }""");
         stub.EnqueueJson(HttpStatusCode.TooManyRequests, """{ "error": "Too fast", "code": "rate_limited" }""",
             r => r.Headers.TryAddWithoutValidation("Retry-After", "7"));
@@ -254,6 +289,7 @@ public class MarketPublisherTests
         Assert.AreEqual(403, forbidden.StatusCode);
         Assert.AreEqual("out_of_scope", forbidden.Code);
         Assert.AreEqual("Out of scope", forbidden.Message);
+        Assert.IsTrue(forbiddenContent.ObservedCancelableToken, "读取错误应答体必须使用带超时的 CancellationToken");
 
         MarketRequestException problem = Assert.ThrowsExactly<MarketRequestException>(() => pub.WhoAmI());
         Assert.AreEqual(403, problem.StatusCode);

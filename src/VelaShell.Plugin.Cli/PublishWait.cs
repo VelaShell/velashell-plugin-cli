@@ -98,11 +98,6 @@ internal static class PublishWait
                     return new WaitOutcome { ExitCode = 1, Result = state, Status = status };
                 }
 
-                if (clock.GetUtcNow() - started >= timeout)
-                {
-                    return new WaitOutcome { ExitCode = 2, Result = "pending", Status = status, TimedOut = true };
-                }
-
                 // 连续轮询结果没有变化时,从 5 秒逐步退避到 15 秒封顶。
                 TimeSpan delay = previousState is not null && string.Equals(previousState, state, StringComparison.Ordinal)
                     ? TimeSpan.FromSeconds(Math.Min(MaxInterval.TotalSeconds, currentInterval.TotalSeconds + 5))
@@ -110,8 +105,7 @@ internal static class PublishWait
                 previousState = state;
                 currentInterval = delay;
 
-                sleep(delay);
-                if (clock.GetUtcNow() - started >= timeout)
+                if (!TrySleepWithinTimeout(delay, started, timeout, clock, sleep))
                 {
                     return new WaitOutcome { ExitCode = 2, Result = "pending", Status = lastStatus, TimedOut = true };
                 }
@@ -119,15 +113,10 @@ internal static class PublishWait
             catch (MarketRequestException ex) when (ex.StatusCode == 429)
             {
                 consecutiveNetworkErrors = 0;
-                if (clock.GetUtcNow() - started >= timeout)
-                {
-                    return new WaitOutcome { ExitCode = 2, Result = "pending", Status = lastStatus, TimedOut = true };
-                }
-                TimeSpan wait = ex.RetryAfter is { } retryAfter && retryAfter > currentInterval
+                TimeSpan planned = ex.RetryAfter is { } retryAfter && retryAfter > currentInterval
                     ? retryAfter
                     : currentInterval;
-                sleep(wait);
-                if (clock.GetUtcNow() - started >= timeout)
+                if (!TrySleepWithinTimeout(planned, started, timeout, clock, sleep))
                 {
                     return new WaitOutcome { ExitCode = 2, Result = "pending", Status = lastStatus, TimedOut = true };
                 }
@@ -139,12 +128,7 @@ internal static class PublishWait
                 {
                     return new WaitOutcome { ExitCode = 1, Result = "error", Status = lastStatus, Error = ex };
                 }
-                if (clock.GetUtcNow() - started >= timeout)
-                {
-                    return new WaitOutcome { ExitCode = 2, Result = "pending", Status = lastStatus, TimedOut = true };
-                }
-                sleep(currentInterval);
-                if (clock.GetUtcNow() - started >= timeout)
+                if (!TrySleepWithinTimeout(currentInterval, started, timeout, clock, sleep))
                 {
                     return new WaitOutcome { ExitCode = 2, Result = "pending", Status = lastStatus, TimedOut = true };
                 }
@@ -154,5 +138,29 @@ internal static class PublishWait
                 return new WaitOutcome { ExitCode = 1, Result = "error", Status = lastStatus, Error = ex };
             }
         }
+    }
+
+    /// <summary>
+    /// 按剩余超时预算截断本次等待时长:实际等待 = min(计划等待, 剩余时间);剩余 ≤ 0 或睡完已到上限则返回 false。
+    /// 避免 429 的大 Retry-After 或退避间隔突破 <c>--timeout</c> 上限。
+    /// </summary>
+    internal static bool TrySleepWithinTimeout(
+        TimeSpan planned,
+        DateTimeOffset started,
+        TimeSpan timeout,
+        TimeProvider clock,
+        Action<TimeSpan> sleep)
+    {
+        TimeSpan remaining = timeout - (clock.GetUtcNow() - started);
+        if (remaining <= TimeSpan.Zero)
+        {
+            return false;
+        }
+        TimeSpan actual = planned <= remaining ? planned : remaining;
+        if (actual > TimeSpan.Zero)
+        {
+            sleep(actual);
+        }
+        return clock.GetUtcNow() - started < timeout;
     }
 }

@@ -23,6 +23,9 @@ internal sealed class StubHandler : HttpMessageHandler
 {
     private readonly Queue<Func<RecordedRequest, HttpResponseMessage>> _responses = new();
 
+    /// <summary>队列耗尽后的兜底应答工厂(例如模拟市场一直返回 429)。</summary>
+    public Func<RecordedRequest, HttpResponseMessage>? FallbackResponse { get; set; }
+
     /// <summary>收到的全部请求。</summary>
     public List<RecordedRequest> Requests { get; } = [];
 
@@ -80,6 +83,10 @@ internal sealed class StubHandler : HttpMessageHandler
 
         if (_responses.Count == 0)
         {
+            if (FallbackResponse is not null)
+            {
+                return FallbackResponse(recorded);
+            }
             throw new InvalidOperationException($"StubHandler has no queued response for {recorded.Method} {recorded.Uri}.");
         }
         return _responses.Dequeue()(recorded);

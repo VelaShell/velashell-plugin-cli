@@ -127,14 +127,14 @@ internal sealed class TrustedPublisher : IDisposable
                 return JsonSerializer.Deserialize<PublishPushResult>(stream, JsonOptions)
                        ?? new PublishPushResult { Status = "Quarantined" };
             }
-            catch (JsonException)
+            catch (Exception ex) when (ex is JsonException or OperationCanceledException)
             {
                 return new PublishPushResult { Status = "Quarantined" };
             }
         }
         if (response.StatusCode == HttpStatusCode.Conflict)
         {
-            PublishErrorBody? error = MarketPublisher.TryReadErrorBody(response);
+            PublishErrorBody? error = MarketPublisher.TryReadErrorBody(response, cts.Token);
             return new PublishPushResult
             {
                 Duplicate = true,
@@ -143,7 +143,7 @@ internal sealed class TrustedPublisher : IDisposable
             };
         }
 
-        ThrowForFailure(response, uploadUrl);
+        ThrowForFailure(response, uploadUrl, cts.Token);
         throw new InvalidOperationException("Unreachable.");
     }
 
@@ -160,12 +160,16 @@ internal sealed class TrustedPublisher : IDisposable
         }
         if (!response.IsSuccessStatusCode)
         {
-            ThrowForFailure(response, url);
+            ThrowForFailure(response, url, cts.Token);
         }
-        using Stream stream = response.Content.ReadAsStream(cts.Token);
         try
         {
+            using Stream stream = response.Content.ReadAsStream(cts.Token);
             return JsonSerializer.Deserialize<MarketPlugin>(stream, JsonOptions);
+        }
+        catch (OperationCanceledException)
+        {
+            throw new MarketRequestException(null, null, $"Timed out talking to {request.RequestUri?.Host}.", isNetworkError: true);
         }
         catch (JsonException ex)
         {
@@ -197,27 +201,17 @@ internal sealed class TrustedPublisher : IDisposable
                     return new PublicWaitOutcome(0, Published: true, TimedOut: false);
                 }
 
-                if (clock.GetUtcNow() - started >= timeout)
+                if (!PublishWait.TrySleepWithinTimeout(interval, started, timeout, clock, sleep))
                 {
                     return new PublicWaitOutcome(2, Published: false, TimedOut: true);
                 }
-                sleep(interval);
                 interval = TimeSpan.FromSeconds(Math.Min(PublishWait.MaxInterval.TotalSeconds, interval.TotalSeconds + 5));
-                if (clock.GetUtcNow() - started >= timeout)
-                {
-                    return new PublicWaitOutcome(2, Published: false, TimedOut: true);
-                }
             }
             catch (MarketRequestException ex) when (ex.StatusCode == 429)
             {
                 consecutiveNetworkErrors = 0;
-                if (clock.GetUtcNow() - started >= timeout)
-                {
-                    return new PublicWaitOutcome(2, Published: false, TimedOut: true);
-                }
-                TimeSpan wait = ex.RetryAfter is { } ra && ra > interval ? ra : interval;
-                sleep(wait);
-                if (clock.GetUtcNow() - started >= timeout)
+                TimeSpan planned = ex.RetryAfter is { } ra && ra > interval ? ra : interval;
+                if (!PublishWait.TrySleepWithinTimeout(planned, started, timeout, clock, sleep))
                 {
                     return new PublicWaitOutcome(2, Published: false, TimedOut: true);
                 }
@@ -229,12 +223,7 @@ internal sealed class TrustedPublisher : IDisposable
                 {
                     return new PublicWaitOutcome(1, Published: false, TimedOut: false, Error: ex);
                 }
-                if (clock.GetUtcNow() - started >= timeout)
-                {
-                    return new PublicWaitOutcome(2, Published: false, TimedOut: true);
-                }
-                sleep(interval);
-                if (clock.GetUtcNow() - started >= timeout)
+                if (!PublishWait.TrySleepWithinTimeout(interval, started, timeout, clock, sleep))
                 {
                     return new PublicWaitOutcome(2, Published: false, TimedOut: true);
                 }
@@ -261,11 +250,15 @@ internal sealed class TrustedPublisher : IDisposable
                 $"Failed to request GitHub Actions OIDC token (HTTP {(int)response.StatusCode}). "
                 + "Verify that the job has 'permissions: id-token: write'.");
         }
-        using Stream stream = response.Content.ReadAsStream(cts.Token);
         GitHubOidcTokenResponse? body;
         try
         {
+            using Stream stream = response.Content.ReadAsStream(cts.Token);
             body = JsonSerializer.Deserialize<GitHubOidcTokenResponse>(stream, JsonOptions);
+        }
+        catch (OperationCanceledException)
+        {
+            throw new MarketRequestException(null, null, $"Timed out talking to {request.RequestUri?.Host}.", isNetworkError: true);
         }
         catch (JsonException ex)
         {
@@ -284,7 +277,8 @@ internal sealed class TrustedPublisher : IDisposable
     {
         try
         {
-            HttpResponseMessage response = _http.Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            // 使用 ResponseContentRead 确保读完应答体同样受本次 CancellationToken 的超时约束。
+            HttpResponseMessage response = _http.Send(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
             int status = (int)response.StatusCode;
             if (status is >= 300 and < 400)
             {
@@ -310,10 +304,10 @@ internal sealed class TrustedPublisher : IDisposable
         }
     }
 
-    private static void ThrowForFailure(HttpResponseMessage response, string url)
+    private static void ThrowForFailure(HttpResponseMessage response, string url, CancellationToken cancellationToken)
     {
         int status = (int)response.StatusCode;
-        PublishErrorBody? body = MarketPublisher.TryReadErrorBody(response);
+        PublishErrorBody? body = MarketPublisher.TryReadErrorBody(response, cancellationToken);
         string? detail = !string.IsNullOrWhiteSpace(body?.Error) ? body.Error
             : !string.IsNullOrWhiteSpace(body?.Detail) ? body.Detail
             : null;

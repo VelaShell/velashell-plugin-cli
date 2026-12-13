@@ -192,4 +192,67 @@ public class PublishWaitTests
         Assert.IsNotNull(outcome.DigestMismatchWarning);
         Assert.Contains("does not match", outcome.DigestMismatchWarning, StringComparison.OrdinalIgnoreCase);
     }
+
+    [TestMethod]
+    public void RateLimited429_LargeRetryAfter_IsClampedToRemainingTimeout()
+    {
+        FakeClock clock = new(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero));
+        List<TimeSpan> sleeps = [];
+        TimeSpan timeout = TimeSpan.FromSeconds(60);
+
+        WaitOutcome outcome = PublishWait.Run(
+            () => throw new MarketRequestException(429, "rate_limited", "Too fast", retryAfter: TimeSpan.FromSeconds(3600)),
+            d => { sleeps.Add(d); clock.Advance(d); },
+            clock,
+            timeout,
+            expectedFileSha256: null);
+
+        TimeSpan totalSlept = sleeps.Aggregate(TimeSpan.Zero, (a, b) => a + b);
+        Assert.AreEqual(2, outcome.ExitCode);
+        Assert.IsTrue(outcome.TimedOut);
+        Assert.AreEqual("pending", outcome.Result);
+        Assert.IsNull(outcome.Status);
+        Assert.IsLessThanOrEqualTo(timeout, totalSlept, $"累计等待 {totalSlept} 超过了 --timeout {timeout}");
+        Assert.IsGreaterThan(TimeSpan.Zero, totalSlept);
+    }
+
+    [TestMethod]
+    public void NormalBackoffAndNetworkError_SleepsAreClampedToRemainingTimeout()
+    {
+        // 正常 pending 退避: timeout=12s -> 第 1 次睡 5s, 第 2 次计划 10s 但被截断到剩余 7s, 累计 12s
+        FakeClock clock = new(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero));
+        List<TimeSpan> sleeps = [];
+        TimeSpan timeout = TimeSpan.FromSeconds(12);
+
+        WaitOutcome pendingOutcome = PublishWait.Run(
+            () => Status("pending"),
+            d => { sleeps.Add(d); clock.Advance(d); },
+            clock,
+            timeout,
+            expectedFileSha256: null);
+
+        TimeSpan totalPendingSleep = sleeps.Aggregate(TimeSpan.Zero, (a, b) => a + b);
+        Assert.AreEqual(2, pendingOutcome.ExitCode);
+        Assert.IsTrue(pendingOutcome.TimedOut);
+        Assert.IsLessThanOrEqualTo(timeout, totalPendingSleep);
+        CollectionAssert.AreEqual((TimeSpan[])[TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(7)], sleeps);
+
+        // 断网重试: timeout=3s, 单次计划 5s -> 截断到 3s 后按超时返回 2
+        FakeClock netClock = new(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero));
+        List<TimeSpan> netSleeps = [];
+        TimeSpan netTimeout = TimeSpan.FromSeconds(3);
+
+        WaitOutcome netOutcome = PublishWait.Run(
+            () => throw new MarketRequestException(null, null, "network down", isNetworkError: true),
+            d => { netSleeps.Add(d); netClock.Advance(d); },
+            netClock,
+            netTimeout,
+            expectedFileSha256: null);
+
+        TimeSpan totalNetSleep = netSleeps.Aggregate(TimeSpan.Zero, (a, b) => a + b);
+        Assert.AreEqual(2, netOutcome.ExitCode);
+        Assert.IsTrue(netOutcome.TimedOut);
+        Assert.IsNull(netOutcome.Status);
+        Assert.IsLessThanOrEqualTo(netTimeout, totalNetSleep);
+    }
 }

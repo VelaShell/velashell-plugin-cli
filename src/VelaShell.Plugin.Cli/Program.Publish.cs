@@ -719,12 +719,55 @@ internal static partial class Program
         {
             return WriteError(command, json, outcome.DigestMismatchWarning, "digest_mismatch", null, stdout, stderr);
         }
+        if (outcome.TimedOut)
+        {
+            if (outcome.Status is { } timedOutStatus)
+            {
+                RenderVersionStatus(command, market, timedOutStatus, "pending", exitCode: 2, timedOut: true, json, stdout, stderr);
+            }
+            else
+            {
+                RenderTimedOutWithoutStatus(command, market, pluginId, version, json, stdout, stderr);
+            }
+            return 2;
+        }
         if (outcome.Status is { } status)
         {
-            RenderVersionStatus(command, market, status, outcome.Result, outcome.ExitCode, outcome.TimedOut, json, stdout, stderr);
+            RenderVersionStatus(command, market, status, outcome.Result, outcome.ExitCode, timedOut: false, json, stdout, stderr);
             return outcome.ExitCode;
         }
         return WriteError(command, json, $"Timed out waiting for {pluginId}@{version}.", "timeout", null, stdout, stderr);
+    }
+
+    private static void RenderTimedOutWithoutStatus(
+        string command,
+        string market,
+        string pluginId,
+        string version,
+        bool json,
+        TextWriter stdout,
+        TextWriter stderr)
+    {
+        if (json)
+        {
+            WriteJson(stdout, new
+            {
+                ok = true,
+                command,
+                market,
+                pluginId,
+                version,
+                result = "pending",
+                state = (string?)null,
+                final = false,
+                findings = Array.Empty<object>()
+            });
+            stderr.WriteLine($"warning: timed out waiting for {pluginId}@{version}; no status was received from the marketplace.");
+            return;
+        }
+
+        stdout.WriteLine($"{pluginId}@{version}  pending");
+        stderr.WriteLine($"warning: timed out waiting for {pluginId}@{version}; no status was received from the marketplace.");
     }
 
     private static void RenderVersionStatus(

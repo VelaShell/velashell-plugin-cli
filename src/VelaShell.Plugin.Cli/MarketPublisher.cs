@@ -280,7 +280,7 @@ internal sealed class MarketPublisher : IDisposable
         }
         if (response.StatusCode == HttpStatusCode.Conflict)
         {
-            PublishErrorBody? error = TryReadErrorBody(response);
+            PublishErrorBody? error = TryReadErrorBody(response, cts.Token);
             return new PublishPushResult
             {
                 Duplicate = true,
@@ -289,7 +289,7 @@ internal sealed class MarketPublisher : IDisposable
             };
         }
 
-        ThrowForFailure(response, url);
+        ThrowForFailure(response, url, cts.Token);
         throw new InvalidOperationException("Unreachable.");
     }
 
@@ -304,7 +304,7 @@ internal sealed class MarketPublisher : IDisposable
         {
             return;
         }
-        ThrowForFailure(response, url);
+        ThrowForFailure(response, url, cts.Token);
     }
 
     private T SendJson<T>(HttpMethod method, string url, TimeSpan timeout)
@@ -314,14 +314,18 @@ internal sealed class MarketPublisher : IDisposable
         using HttpResponseMessage response = SendCore(request, cts.Token);
         if (!response.IsSuccessStatusCode)
         {
-            ThrowForFailure(response, url);
+            ThrowForFailure(response, url, cts.Token);
         }
-        using Stream stream = response.Content.ReadAsStream(cts.Token);
         try
         {
+            using Stream stream = response.Content.ReadAsStream(cts.Token);
             return JsonSerializer.Deserialize<T>(stream, JsonOptions)
                    ?? throw new MarketRequestException((int)response.StatusCode, null,
                        $"The marketplace returned an empty body for {url}.");
+        }
+        catch (OperationCanceledException)
+        {
+            throw new MarketRequestException(null, null, $"Timed out talking to {request.RequestUri?.Host}.", isNetworkError: true);
         }
         catch (JsonException ex)
         {
@@ -342,7 +346,8 @@ internal sealed class MarketPublisher : IDisposable
     {
         try
         {
-            HttpResponseMessage response = _http.Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            // 使用 ResponseContentRead 确保读完应答体同样受本次 CancellationToken 的超时约束。
+            HttpResponseMessage response = _http.Send(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
             int status = (int)response.StatusCode;
             if (status is >= 300 and < 400)
             {
@@ -368,10 +373,10 @@ internal sealed class MarketPublisher : IDisposable
         }
     }
 
-    private static void ThrowForFailure(HttpResponseMessage response, string url)
+    private static void ThrowForFailure(HttpResponseMessage response, string url, CancellationToken cancellationToken)
     {
         int status = (int)response.StatusCode;
-        PublishErrorBody? body = TryReadErrorBody(response);
+        PublishErrorBody? body = TryReadErrorBody(response, cancellationToken);
         string? detail = FirstNonEmpty(body?.Error, body?.Detail);
         string? code = string.IsNullOrWhiteSpace(body?.Code) ? null : body.Code;
         TimeSpan? retryAfter = response.StatusCode == HttpStatusCode.TooManyRequests ? ReadRetryAfter(response) : null;
@@ -430,20 +435,20 @@ internal sealed class MarketPublisher : IDisposable
             using Stream stream = response.Content.ReadAsStream(cancellationToken);
             return JsonSerializer.Deserialize<T>(stream, JsonOptions);
         }
-        catch (Exception ex) when (ex is JsonException or IOException or NotSupportedException)
+        catch (Exception ex) when (ex is JsonException or IOException or NotSupportedException or OperationCanceledException)
         {
             return default;
         }
     }
 
-    internal static PublishErrorBody? TryReadErrorBody(HttpResponseMessage response)
+    internal static PublishErrorBody? TryReadErrorBody(HttpResponseMessage response, CancellationToken cancellationToken = default)
     {
         try
         {
-            using Stream stream = response.Content.ReadAsStream();
+            using Stream stream = response.Content.ReadAsStream(cancellationToken);
             return JsonSerializer.Deserialize<PublishErrorBody>(stream, JsonOptions);
         }
-        catch (Exception ex) when (ex is JsonException or IOException or NotSupportedException)
+        catch (Exception ex) when (ex is JsonException or IOException or NotSupportedException or OperationCanceledException)
         {
             return null;
         }

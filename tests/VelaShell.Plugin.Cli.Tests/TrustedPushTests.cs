@@ -202,4 +202,59 @@ public class TrustedPushTests
             Assert.Contains("My Uploads", stderr.ToString(), StringComparison.Ordinal);
         }
     }
+
+    [TestMethod]
+    public void TrustedPushWaitPublic_LargeRetryAfterAndBackoff_AreClampedToRemainingTimeout()
+    {
+        string pkg = PushCommandTests.PackMinimal(_work, "acme.snippets", "1.5.1");
+        TimeSpan timeout = TimeSpan.FromSeconds(60);
+
+        // 1) 公开轮询收到 429 + Retry-After: 3600, --timeout 60 -> 累计等待 <= 60s, 退出码 2
+        using (StubHandler stub = new())
+        {
+            stub.EnqueueJson(HttpStatusCode.OK, $$"""{ "value": "{{OidcJwt}}" }""");
+            stub.EnqueueJson(HttpStatusCode.Accepted, """{ "pluginId": "acme.snippets", "version": "1.5.1", "status": "Quarantined" }""");
+            stub.FallbackResponse = _ =>
+            {
+                HttpResponseMessage resp = new(HttpStatusCode.TooManyRequests)
+                {
+                    Content = new StringContent("""{ "error": "Too fast", "code": "rate_limited" }""", System.Text.Encoding.UTF8, "application/json")
+                };
+                resp.Headers.TryAddWithoutValidation("Retry-After", "3600");
+                return resp;
+            };
+
+            FakeClock clock = new(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero));
+            List<TimeSpan> sleeps = [];
+            using TrustedPublisher trusted = new("https://market.example.com", null, false, ActionsUrl, ActionsRequestToken, stub);
+            StringWriter stdout = new(), stderr = new();
+
+            int code = Program.TrustedPushCore(
+                new PushRequest(pkg, Wait: true, Timeout: timeout, Json: true),
+                trusted, statusPublisher: null, stdout, stderr,
+                sleep: d => { sleeps.Add(d); clock.Now += d; },
+                clock: clock);
+
+            TimeSpan totalSlept = sleeps.Aggregate(TimeSpan.Zero, (a, b) => a + b);
+            Assert.AreEqual(2, code);
+            Assert.IsLessThanOrEqualTo(timeout, totalSlept, $"累计等待 {totalSlept} 超过了 --timeout {timeout}");
+            Assert.IsGreaterThan(TimeSpan.Zero, totalSlept);
+            using JsonDocument doc = JsonDocument.Parse(stdout.ToString());
+            Assert.AreEqual("pending", doc.RootElement.GetProperty("result").GetString());
+        }
+
+        // 2) 正常公开轮询退避: timeout=12s -> 5s + 7s = 12s(绝不越过上限)
+        FakeClock backoffClock = new(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero));
+        List<TimeSpan> backoffSleeps = [];
+        PublicWaitOutcome backoffOutcome = TrustedPublisher.WaitPublic(
+            () => new MarketPlugin { Id = "acme.snippets", Versions = [] },
+            "1.5.1",
+            d => { backoffSleeps.Add(d); backoffClock.Now += d; },
+            backoffClock,
+            TimeSpan.FromSeconds(12));
+
+        Assert.AreEqual(2, backoffOutcome.ExitCode);
+        Assert.IsTrue(backoffOutcome.TimedOut);
+        CollectionAssert.AreEqual((TimeSpan[])[TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(7)], backoffSleeps);
+    }
 }
