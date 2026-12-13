@@ -17,6 +17,13 @@ internal sealed record PushRequest(
     bool Wait = false,
     TimeSpan? Timeout = null);
 
+/// <summary><c>status</c> 命令的核心入参。</summary>
+internal sealed record StatusRequest(
+    string? Target = null,
+    bool Wait = false,
+    TimeSpan? Timeout = null,
+    bool Json = false);
+
 /// <summary>
 /// 发布相关子命令(<c>push</c> / <c>status</c> / <c>withdraw</c>)的入口与核心实现。
 /// 退出码约定:0 成功、1 失败、2 尚未得出结论(pending / needs_review / --wait 超时)。
@@ -101,8 +108,36 @@ internal static partial class Program
         }
     }
 
-    /// <summary>执行 <c>push</c> 核心逻辑:校验本地包 → 读清单 → 流式上传 → 输出文本或 JSON 并返回退出码。</summary>
-    internal static int PushCore(PushRequest request, MarketPublisher publisher, TextWriter stdout, TextWriter stderr)
+    private static int Status(string[] args)
+    {
+        PublishOptions options = PublishOptions.Parse(args);
+        bool json = options.Has("--json");
+        try
+        {
+            string? target = options.Positional.FirstOrDefault();
+            bool wait = options.Has("--wait");
+            TimeSpan? timeout = ParseTimeoutOption(options);
+            bool allowInsecureHttp = options.Has("--allow-insecure-http");
+
+            string apiKey = MarketPublisher.ResolveApiKey(options.Get("--api-key"));
+            using var publisher = new MarketPublisher(options.Get("--source"), apiKey, allowInsecureHttp);
+            StatusRequest request = new(target, wait, timeout, json);
+            return StatusCore(request, publisher, Console.Out, Console.Error);
+        }
+        catch (Exception ex) when (ex is CliException or MarketRequestException or IOException)
+        {
+            return WriteCommandFailure("status", json, ex, Console.Out, Console.Error);
+        }
+    }
+
+    /// <summary>执行 <c>push</c> 核心逻辑:校验本地包 → 读清单 → 流式上传 → 可选等待检测结果。</summary>
+    internal static int PushCore(
+        PushRequest request,
+        MarketPublisher publisher,
+        TextWriter stdout,
+        TextWriter stderr,
+        Action<TimeSpan>? sleep = null,
+        TimeProvider? clock = null)
     {
         string fullPath = Path.GetFullPath(request.PackagePath);
         if (!File.Exists(fullPath))
@@ -112,10 +147,15 @@ internal static partial class Program
 
         PluginManifest manifest;
         long packageSize;
+        string? localFileSha256 = null;
         try
         {
             packageSize = new FileInfo(fullPath).Length;
             manifest = ReadPackageManifest(fullPath);
+            if (request.Wait)
+            {
+                localFileSha256 = PluginInstaller.FileDigest(fullPath);
+            }
         }
         catch (Exception ex) when (ex is VpxFormatException or PluginManifestException or CliException or IOException)
         {
@@ -170,27 +210,277 @@ internal static partial class Program
         string pluginId = string.IsNullOrEmpty(result.PluginId) ? manifest.Id : result.PluginId;
         string version = string.IsNullOrEmpty(result.Version) ? manifest.Version : result.Version;
 
-        if (request.Json)
+        if (!request.Wait)
+        {
+            if (request.Json)
+            {
+                WriteJson(stdout, new
+                {
+                    ok = true,
+                    command = "push",
+                    market = publisher.BaseUrl,
+                    pluginId,
+                    version,
+                    result = "accepted",
+                    state = "pending",
+                    final = false,
+                    findings = Array.Empty<object>()
+                });
+            }
+            else
+            {
+                stdout.WriteLine($"Accepted {pluginId} {version} (status: {result.Status ?? "Quarantined"}).");
+                stdout.WriteLine($"Track status with: vela-plugin status {pluginId}@{version}");
+            }
+            return 0;
+        }
+
+        progressOut.WriteLine($"Accepted {pluginId} {version}; waiting for marketplace inspection...");
+        WaitOutcome outcome = PublishWait.Run(
+            () => publisher.GetStatus(pluginId, version),
+            sleep ?? Thread.Sleep,
+            clock ?? TimeProvider.System,
+            request.Timeout ?? PublishWait.DefaultTimeout,
+            localFileSha256);
+
+        return RenderWaitOutcome("push", publisher.BaseUrl, pluginId, version, outcome, request.Json, stdout, stderr);
+    }
+
+    /// <summary>执行 <c>status</c> 核心逻辑:支持无参(whoami+plugins)、&lt;id&gt;(版本表)、&lt;id&gt;@&lt;ver&gt;(单版本状态与 --wait)。</summary>
+    internal static int StatusCore(
+        StatusRequest request,
+        MarketPublisher publisher,
+        TextWriter stdout,
+        TextWriter stderr,
+        Action<TimeSpan>? sleep = null,
+        TimeProvider? clock = null)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(request.Target))
+            {
+                if (request.Wait)
+                {
+                    return WriteError("status", request.Json, "--wait requires a specific version target (<id>@<version>).", null, null, stdout, stderr);
+                }
+                PublishWhoAmI key = publisher.WhoAmI();
+                PublishPluginItem[] plugins = publisher.ListPlugins();
+                if (request.Json)
+                {
+                    WriteJson(stdout, new
+                    {
+                        ok = true,
+                        command = "status",
+                        market = publisher.BaseUrl,
+                        key = new
+                        {
+                            keyId = key.KeyId,
+                            name = key.Name,
+                            patterns = key.Patterns,
+                            permissions = key.Permissions,
+                            expiresAt = key.ExpiresAt
+                        },
+                        plugins = plugins.Select(p => new
+                        {
+                            id = p.Id,
+                            displayName = p.DisplayName,
+                            latestVersion = p.LatestVersion,
+                            isUnlisted = p.IsUnlisted,
+                            updatedAt = p.UpdatedAt
+                        }).ToArray()
+                    });
+                }
+                else
+                {
+                    stdout.WriteLine($"API Key     {key.KeyId} ({key.Name})");
+                    stdout.WriteLine($"  patterns    {string.Join(", ", key.Patterns)}");
+                    stdout.WriteLine($"  permissions {string.Join(", ", key.Permissions)}");
+                    stdout.WriteLine($"  expires     {key.ExpiresAt:O}");
+                    stdout.WriteLine($"  market      {publisher.BaseUrl}");
+                    if (plugins.Length == 0)
+                    {
+                        stdout.WriteLine("Plugins     (none in scope)");
+                    }
+                    else
+                    {
+                        stdout.WriteLine($"Plugins ({plugins.Length}):");
+                        foreach (PublishPluginItem p in plugins)
+                        {
+                            string ver = p.LatestVersion ?? "(unreleased)";
+                            string unlisted = p.IsUnlisted ? " [unlisted]" : "";
+                            stdout.WriteLine($"  {p.Id,-32} {ver,-14} {p.DisplayName}{unlisted}");
+                        }
+                    }
+                }
+                return 0;
+            }
+
+            (string id, string? version) = SplitIdAndVersion(request.Target);
+            if (version is null)
+            {
+                if (request.Wait)
+                {
+                    return WriteError("status", request.Json, "--wait requires a specific version target (<id>@<version>).", null, null, stdout, stderr);
+                }
+                PublishVersionItem[] versions = publisher.ListVersions(id);
+                if (request.Json)
+                {
+                    WriteJson(stdout, new
+                    {
+                        ok = true,
+                        command = "status",
+                        market = publisher.BaseUrl,
+                        pluginId = id,
+                        versions = versions.Select(v => new
+                        {
+                            version = v.Version,
+                            status = v.Status,
+                            state = v.State,
+                            final = v.Final,
+                            uploadedAt = v.UploadedAt,
+                            publishedAt = v.PublishedAt,
+                            packageSize = v.PackageSize,
+                            publishedVia = v.PublishedVia
+                        }).ToArray()
+                    });
+                }
+                else
+                {
+                    stdout.WriteLine($"{id} ({versions.Length} version(s)) - {publisher.BaseUrl}");
+                    foreach (PublishVersionItem v in versions)
+                    {
+                        string via = string.IsNullOrEmpty(v.PublishedVia) ? "" : $"  via {v.PublishedVia}";
+                        stdout.WriteLine($"  {v.Version,-16} {v.State,-13} {v.Status,-12} {Format.Bytes(v.PackageSize),-10}{via}");
+                    }
+                }
+                return 0;
+            }
+
+            if (request.Wait)
+            {
+                WaitOutcome outcome = PublishWait.Run(
+                    () => publisher.GetStatus(id, version),
+                    sleep ?? Thread.Sleep,
+                    clock ?? TimeProvider.System,
+                    request.Timeout ?? PublishWait.DefaultTimeout,
+                    expectedFileSha256: null);
+                return RenderWaitOutcome("status", publisher.BaseUrl, id, version, outcome, request.Json, stdout, stderr);
+            }
+
+            PublishVersionStatus single = publisher.GetStatus(id, version);
+            int exitCode = ExitCodeForState(single.State);
+            RenderVersionStatus("status", publisher.BaseUrl, single, single.State, exitCode, timedOut: false, request.Json, stdout, stderr);
+            return exitCode;
+        }
+        catch (MarketRequestException ex)
+        {
+            return WriteCommandFailure("status", request.Json, ex, stdout, stderr);
+        }
+    }
+
+    internal static int ExitCodeForState(string state) =>
+        state.ToLowerInvariant() switch
+        {
+            "published" => 0,
+            "pending" or "needs_review" => 2,
+            _ => 1
+        };
+
+    private static int RenderWaitOutcome(
+        string command,
+        string market,
+        string pluginId,
+        string version,
+        WaitOutcome outcome,
+        bool json,
+        TextWriter stdout,
+        TextWriter stderr)
+    {
+        if (outcome.Error is not null)
+        {
+            return WriteCommandFailure(command, json, outcome.Error, stdout, stderr);
+        }
+        if (outcome.DigestMismatchWarning is not null)
+        {
+            return WriteError(command, json, outcome.DigestMismatchWarning, "digest_mismatch", null, stdout, stderr);
+        }
+        if (outcome.Status is { } status)
+        {
+            RenderVersionStatus(command, market, status, outcome.Result, outcome.ExitCode, outcome.TimedOut, json, stdout, stderr);
+            return outcome.ExitCode;
+        }
+        return WriteError(command, json, $"Timed out waiting for {pluginId}@{version}.", "timeout", null, stdout, stderr);
+    }
+
+    private static void RenderVersionStatus(
+        string command,
+        string market,
+        PublishVersionStatus status,
+        string result,
+        int exitCode,
+        bool timedOut,
+        bool json,
+        TextWriter stdout,
+        TextWriter stderr)
+    {
+        PublishScanFinding[] findings = status.Scan?.Findings ?? [];
+        if (json)
         {
             WriteJson(stdout, new
             {
-                ok = true,
-                command = "push",
-                market = publisher.BaseUrl,
-                pluginId,
-                version,
-                result = "accepted",
-                state = "pending",
-                final = false,
-                findings = Array.Empty<object>()
+                ok = exitCode != 1,
+                command,
+                market,
+                pluginId = status.PluginId,
+                version = status.Version,
+                result,
+                state = status.State,
+                final = status.Final,
+                findings = findings.Select(f => new
+                {
+                    code = f.Code,
+                    severity = f.Severity,
+                    message = f.Message,
+                    path = f.Path
+                }).ToArray()
             });
+            return;
         }
-        else
+
+        stdout.WriteLine($"{status.PluginId}@{status.Version}  {status.State} ({status.Status})");
+        if (!string.IsNullOrEmpty(status.Signature))
         {
-            stdout.WriteLine($"Accepted {pluginId} {version} (status: {result.Status ?? "Quarantined"}).");
-            stdout.WriteLine($"Track status with: vela-plugin status {pluginId}@{version}");
+            stdout.WriteLine($"  signature    {status.Signature}");
         }
-        return 0;
+        if (!string.IsNullOrEmpty(status.PublishedVia))
+        {
+            stdout.WriteLine($"  publishedVia {status.PublishedVia}");
+        }
+        if (!string.IsNullOrEmpty(status.FileSha256))
+        {
+            stdout.WriteLine($"  fileSha256   {status.FileSha256}");
+        }
+        if (findings.Length > 0)
+        {
+            stdout.WriteLine("  findings:");
+            foreach (PublishScanFinding f in findings)
+            {
+                string loc = string.IsNullOrEmpty(f.Path) ? "" : $" ({f.Path})";
+                stdout.WriteLine($"    [{f.Severity}] {f.Code}: {f.Message}{loc}");
+            }
+        }
+        if (timedOut)
+        {
+            stderr.WriteLine("warning: timed out while the package is still pending inspection.");
+        }
+        else if (string.Equals(status.State, "needs_review", StringComparison.OrdinalIgnoreCase))
+        {
+            stdout.WriteLine("Note: this package requires manual moderator review. Do not retry pushing the same version.");
+        }
+        else if (string.Equals(status.State, "errored", StringComparison.OrdinalIgnoreCase))
+        {
+            stderr.WriteLine("error: inspection engine errored; it is safe to re-push the same package later.");
+        }
     }
 
     internal static PluginManifest ReadPackageManifest(string packagePath)

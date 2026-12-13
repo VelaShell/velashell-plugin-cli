@@ -59,6 +59,7 @@ internal static partial class Program
             "list" or "ls" => ListInstalled(rest),
             "search" => Search(rest),
             "push" => Push(rest),
+            "status" => Status(rest),
             "dev" => Dev(rest),
             "doctor" => Doctor(rest),
             "hosts" => Hosts(rest),
