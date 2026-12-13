@@ -24,7 +24,7 @@ internal static partial class Program
         {
             return Run(args);
         }
-        catch (Exception ex) when (ex is VpxFormatException or PluginManifestException or CliException)
+        catch (Exception ex) when (ex is VpxFormatException or PluginManifestException or CliException or MarketRequestException)
         {
             Error(ex.Message);
             return 1;
