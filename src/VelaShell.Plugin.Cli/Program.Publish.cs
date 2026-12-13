@@ -103,6 +103,29 @@ internal static partial class Program
             TimeSpan? timeout = ParseTimeoutOption(options);
             bool allowInsecureHttp = options.Has("--allow-insecure-http");
 
+            if (options.Has("--trusted"))
+            {
+                string? source = options.Get("--source");
+                string? audience = options.Get("--audience");
+                using var trusted = new TrustedPublisher(source, audience, allowInsecureHttp);
+                MarketPublisher? statusPublisher = null;
+                try
+                {
+                    // --trusted --wait 时若同时配了 VELA_PLUGIN_API_KEY / --api-key,走详细状态接口;否则轮询公开接口。
+                    string? optionalKey = options.Get("--api-key") ?? Environment.GetEnvironmentVariable(MarketPublisher.ApiKeyEnvironmentVariable);
+                    if (wait && !string.IsNullOrEmpty(optionalKey))
+                    {
+                        statusPublisher = new MarketPublisher(source, optionalKey, allowInsecureHttp);
+                    }
+                    PushRequest trustedRequest = new(packagePath, releaseNotes, skipDuplicate, json, wait, timeout);
+                    return TrustedPushCore(trustedRequest, trusted, statusPublisher, Console.Out, Console.Error);
+                }
+                finally
+                {
+                    statusPublisher?.Dispose();
+                }
+            }
+
             string apiKey = MarketPublisher.ResolveApiKey(options.Get("--api-key"));
             using var publisher = new MarketPublisher(options.Get("--source"), apiKey, allowInsecureHttp);
             PushRequest request = new(packagePath, releaseNotes, skipDuplicate, json, wait, timeout);
@@ -360,6 +383,182 @@ internal static partial class Program
             localFileSha256);
 
         return RenderWaitOutcome("push", publisher.BaseUrl, pluginId, version, outcome, request.Json, stdout, stderr);
+    }
+
+    /// <summary>执行 <c>push --trusted</c> 核心逻辑:校验本地包 → 申请 OIDC 令牌并上传 → 可选等待发布结果。</summary>
+    internal static int TrustedPushCore(
+        PushRequest request,
+        TrustedPublisher trusted,
+        MarketPublisher? statusPublisher,
+        TextWriter stdout,
+        TextWriter stderr,
+        Action<TimeSpan>? sleep = null,
+        TimeProvider? clock = null)
+    {
+        string fullPath = Path.GetFullPath(request.PackagePath);
+        if (!File.Exists(fullPath))
+        {
+            return WriteError("push", request.Json, $"Package not found: {fullPath}", null, null, stdout, stderr);
+        }
+
+        PluginManifest manifest;
+        long packageSize;
+        string? localFileSha256 = null;
+        try
+        {
+            packageSize = new FileInfo(fullPath).Length;
+            manifest = ReadPackageManifest(fullPath);
+            if (request.Wait && statusPublisher is not null)
+            {
+                localFileSha256 = PluginInstaller.FileDigest(fullPath);
+            }
+        }
+        catch (Exception ex) when (ex is VpxFormatException or PluginManifestException or CliException or IOException)
+        {
+            return WriteCommandFailure("push", request.Json, ex, stdout, stderr);
+        }
+
+        TextWriter progressOut = request.Json ? stderr : stdout;
+        progressOut.WriteLine($"pushing {manifest.Id} {manifest.Version} ({Format.Bytes(packageSize)}) to {trusted.BaseUrl} (trusted OIDC)");
+
+        PublishPushResult result;
+        try
+        {
+            result = trusted.Push(fullPath, request.ReleaseNotes);
+        }
+        catch (MarketRequestException ex)
+        {
+            return WriteCommandFailure("push", request.Json, ex, stdout, stderr);
+        }
+
+        if (result.Duplicate)
+        {
+            if (request.SkipDuplicate)
+            {
+                if (request.Json)
+                {
+                    WriteJson(stdout, new
+                    {
+                        ok = true,
+                        command = "push",
+                        market = trusted.BaseUrl,
+                        pluginId = manifest.Id,
+                        version = manifest.Version,
+                        result = "duplicate",
+                        state = "published",
+                        final = true,
+                        findings = Array.Empty<object>()
+                    });
+                }
+                else
+                {
+                    stdout.WriteLine($"Skipped {manifest.Id} {manifest.Version}: already published (--skip-duplicate).");
+                }
+                return 0;
+            }
+
+            string dupMessage = $"{manifest.Id} {manifest.Version} is already published. "
+                                + "Bump the version number, or pass --skip-duplicate to ignore already-published versions.";
+            return WriteError("push", request.Json, dupMessage, null, 409, stdout, stderr);
+        }
+
+        string pluginId = string.IsNullOrEmpty(result.PluginId) ? manifest.Id : result.PluginId;
+        string version = string.IsNullOrEmpty(result.Version) ? manifest.Version : result.Version;
+
+        if (!request.Wait)
+        {
+            if (request.Json)
+            {
+                WriteJson(stdout, new
+                {
+                    ok = true,
+                    command = "push",
+                    market = trusted.BaseUrl,
+                    pluginId,
+                    version,
+                    result = "accepted",
+                    state = "pending",
+                    final = false,
+                    findings = Array.Empty<object>()
+                });
+            }
+            else
+            {
+                stdout.WriteLine($"Accepted {pluginId} {version} (status: {result.Status ?? "Quarantined"}).");
+            }
+            return 0;
+        }
+
+        if (statusPublisher is not null)
+        {
+            progressOut.WriteLine($"Accepted {pluginId} {version}; waiting for marketplace inspection...");
+            WaitOutcome outcome = PublishWait.Run(
+                () => statusPublisher.GetStatus(pluginId, version),
+                sleep ?? Thread.Sleep,
+                clock ?? TimeProvider.System,
+                request.Timeout ?? PublishWait.DefaultTimeout,
+                localFileSha256);
+            return RenderWaitOutcome("push", trusted.BaseUrl, pluginId, version, outcome, request.Json, stdout, stderr);
+        }
+
+        progressOut.WriteLine($"Accepted {pluginId} {version}; polling public listing until published...");
+        PublicWaitOutcome publicOutcome = TrustedPublisher.WaitPublic(
+            () => trusted.TryGetPublicPlugin(pluginId),
+            version,
+            sleep ?? Thread.Sleep,
+            clock ?? TimeProvider.System,
+            request.Timeout ?? PublishWait.DefaultTimeout);
+
+        if (publicOutcome.Error is not null)
+        {
+            return WriteCommandFailure("push", request.Json, publicOutcome.Error, stdout, stderr);
+        }
+        if (publicOutcome.Published)
+        {
+            if (request.Json)
+            {
+                WriteJson(stdout, new
+                {
+                    ok = true,
+                    command = "push",
+                    market = trusted.BaseUrl,
+                    pluginId,
+                    version,
+                    result = "published",
+                    state = "published",
+                    final = true,
+                    findings = Array.Empty<object>()
+                });
+            }
+            else
+            {
+                stdout.WriteLine($"Published {pluginId}@{version} on {trusted.BaseUrl}.");
+            }
+            return 0;
+        }
+
+        const string timeoutNote = "Timed out waiting for the version to appear publicly. Without an API key, rejection or review reasons cannot be viewed; check 'My Uploads' on the marketplace.";
+        if (request.Json)
+        {
+            WriteJson(stdout, new
+            {
+                ok = true,
+                command = "push",
+                market = trusted.BaseUrl,
+                pluginId,
+                version,
+                result = "pending",
+                state = "pending",
+                final = false,
+                findings = Array.Empty<object>()
+            });
+            stderr.WriteLine($"warning: {timeoutNote}");
+        }
+        else
+        {
+            stderr.WriteLine($"warning: {timeoutNote}");
+        }
+        return 2;
     }
 
     /// <summary>执行 <c>status</c> 核心逻辑:支持无参(whoami+plugins)、&lt;id&gt;(版本表)、&lt;id&gt;@&lt;ver&gt;(单版本状态与 --wait)。</summary>
