@@ -24,7 +24,7 @@ internal static partial class Program
         {
             return Run(args);
         }
-        catch (Exception ex) when (ex is VpxFormatException or PluginManifestException or CliException)
+        catch (Exception ex) when (ex is VpxFormatException or PluginManifestException or CliException or MarketRequestException)
         {
             Error(ex.Message);
             return 1;
@@ -36,7 +36,7 @@ internal static partial class Program
         }
     }
 
-    private static int Run(string[] args)
+    internal static int Run(string[] args)
     {
         if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
         {
@@ -58,6 +58,9 @@ internal static partial class Program
             "update" or "upgrade" => Update(rest),
             "list" or "ls" => ListInstalled(rest),
             "search" => Search(rest),
+            "push" => Push(rest),
+            "status" => Status(rest),
+            "withdraw" => Withdraw(rest),
             "dev" => Dev(rest),
             "doctor" => Doctor(rest),
             "hosts" => Hosts(rest),
@@ -889,6 +892,25 @@ internal static partial class Program
           search [text]         Search the marketplace
                   --page / --size / --source
 
+        PUBLISHING
+          push <pkg.vpx>        Upload a new version of an existing plugin to the marketplace
+                  --source      Marketplace base URL (env VELA_PLUGIN_MARKET)
+                  --api-key     API key (prefer env VELA_PLUGIN_API_KEY)
+                  --release-notes <text>       Release notes text
+                  --release-notes-file <path>  Read release notes from a UTF-8 file
+                  --skip-duplicate             Exit 0 if this version is already published
+                  --wait                       Poll until inspection finishes (or needs review)
+                  --timeout <seconds>          Max wait seconds for --wait (default: 900)
+                  --trusted                    Use GitHub Actions OIDC (/api/uploads/trusted)
+                  --audience <aud>             OIDC audience for --trusted (default: velashell-market)
+                  --json                       Print a single JSON object to stdout
+                  --allow-insecure-http        Allow plain HTTP to non-loopback hosts
+          status [<id>[@<ver>]] Show API key info, plugins, versions, or a version's scan status
+                  --wait / --timeout / --source / --api-key / --json / --allow-insecure-http
+          withdraw <id>@<ver>   Physically remove a published version from the marketplace
+                  --yes         Required confirmation (non-interactive)
+                  --source / --api-key / --json / --allow-insecure-http
+
         PACKAGING
           pack <dir>            Pack a plugin output directory into a .vpx package
               -o, --output      Output path (default: <id>-<version>.vpx next to <dir>)
@@ -938,6 +960,8 @@ internal static partial class Program
 
           dotnet build -c Release
           vela-plugin pack bin/Release/net11.0 -k ~/keys/acme.pem
+          vela-plugin push acme.snippets-1.0.0.vpx --wait
+          vela-plugin status acme.snippets@1.0.0
           vela-plugin dev init          # then press F5 in your IDE
           vela-plugin doctor
 

@@ -416,7 +416,7 @@ internal sealed class Marketplace : IDisposable
     }
 
     /// <summary>本工具的包版本,拼进 User-Agent 让商店那边能看出客户端版本分布。</summary>
-    private static string ToolVersion =>
+    internal static string ToolVersion =>
         typeof(Marketplace).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
         ?? typeof(Marketplace).Assembly.GetName().Version?.ToString()
         ?? "0.0.0";
